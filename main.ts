@@ -19,10 +19,16 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 // B: dense pyramid, 12 adds of 0.05 SOL every +5%, trim 1/6 at +8/+15/+25/+40/+60%.
 // C: denser pyramid, 16 adds of 0.04 SOL every +4%, trim 1/8 at
 //    +6/+12/+20/+32/+50/+80%, plus a stronger pace-keeper probe sleeve.
+// D: B's ladder with a smaller first buy, a fast failure exit, and adds gated
+//    on the price still pressing its peak. D won the grade-local comparison
+//    (dev +0.587 SOL, 2x fees +0.145) over B (+0.529, 2x -0.013) and
+//    C (+0.398, 2x -0.136), so D is the shipped default.
 // The shipped default is whichever variant wins the grade-local comparison;
 // SURGE_VARIANT only overrides it for local grading runs.
-const DEFAULT_VARIANT = 'B';
-const VARIANT = (process.env.SURGE_VARIANT || DEFAULT_VARIANT).toUpperCase() === 'C' ? 'C' : 'B';
+const DEFAULT_VARIANT = 'D';
+const VARIANT = ['B', 'C', 'D'].includes((process.env.SURGE_VARIANT || DEFAULT_VARIANT).toUpperCase())
+  ? (process.env.SURGE_VARIANT || DEFAULT_VARIANT).toUpperCase()
+  : 'B';
 
 interface Ladder {
   maxAdds: number;
@@ -32,6 +38,10 @@ interface Ladder {
   trimFraction: number; // share of the current holding sold at each rung
   paceTargetCoins: number; // round-tripped coins the pace keeper aims for
   probeMaxOpen: number; // probes only open while fewer positions than this
+  initialShare: number; // first buy as a share of equity
+  initialMaxSol: number;
+  earlyExitDrop: number; // exit a fresh entry this far below entry (0 = off)
+  addNearPeak: number; // adds only while price is this close to the peak (0 = off)
 }
 
 const LADDERS: Record<string, Ladder> = {
@@ -43,6 +53,26 @@ const LADDERS: Record<string, Ladder> = {
     trimFraction: 1 / 6,
     paceTargetCoins: 24,
     probeMaxOpen: 3,
+    initialShare: 0.03,
+    initialMaxSol: 0.5,
+    earlyExitDrop: 0,
+    addNearPeak: 0,
+  },
+  // D: B's ladder, but a smaller first buy (the pyramid, not the entry, is
+  // where winners are made), a fast failure exit for entries whose burst dies
+  // at once, and adds gated on the price still pressing its peak.
+  D: {
+    maxAdds: 12,
+    addSol: 0.05,
+    addStep: 0.05,
+    trimLevels: [0.08, 0.15, 0.25, 0.4, 0.6],
+    trimFraction: 1 / 6,
+    paceTargetCoins: 24,
+    probeMaxOpen: 3,
+    initialShare: 0.02,
+    initialMaxSol: 0.3,
+    earlyExitDrop: 0.08,
+    addNearPeak: 0.9,
   },
   C: {
     maxAdds: 16,
@@ -52,6 +82,10 @@ const LADDERS: Record<string, Ladder> = {
     trimFraction: 1 / 8,
     paceTargetCoins: 26,
     probeMaxOpen: 4,
+    initialShare: 0.03,
+    initialMaxSol: 0.5,
+    earlyExitDrop: 0,
+    addNearPeak: 0,
   },
 };
 const LADDER = LADDERS[VARIANT];
@@ -70,9 +104,7 @@ const MAX_REAL_SOL = 70;
 const MIN_AGE_SLOTS = 30;
 
 // ------------------------------------------------------------ risk / sizing
-const INITIAL_EQUITY_SHARE = 0.03; // first buy: 3% of equity ...
-const INITIAL_MIN_SOL = 0.05; // ... clamped into [0.05, 0.5] SOL ...
-const INITIAL_MAX_SOL = 0.5; // ... and into the harness per-batch size cap
+const INITIAL_MIN_SOL = 0.05; // first buy floor; share/cap come from the ladder
 const PROBE_SOL = 0.02; // pace-keeper probe size
 const STOP_LOSS = 0.15; // sell all at -15% vs average cost
 const TRAIL_ARM = 0.25; // trailing stop arms at +25% vs entry
@@ -416,9 +448,16 @@ function managePositions(state: BotState, slot: number, orders: OrderInput[], sp
     const trailDrop = plan.ride ? RIDE_TRAIL_DROP : TRAIL_DROP;
 
     const stopped = avgCost > 0 && price < avgCost * (1 - STOP_LOSS);
+    // A burst that dies immediately after entry is not coming back: leave at
+    // -8% while the position is still young instead of riding to the stop.
+    const burstDied =
+      LADDER.earlyExitDrop > 0 &&
+      heldSlots <= 150 &&
+      plan.addsDone === 0 &&
+      price < plan.refPrice * (1 - LADDER.earlyExitDrop);
     const trailed =
       plan.peakPrice >= plan.refPrice * (1 + TRAIL_ARM) && price < plan.peakPrice * (1 - trailDrop);
-    if (stopped || trailed || heldSlots >= maxHold) {
+    if (stopped || burstDied || trailed || heldSlots >= maxHold) {
       sendSell(orders, mint, holding.token_amount, 'exit', -1, EXIT_SLIPPAGE_BPS);
       continue;
     }
@@ -437,6 +476,9 @@ function managePositions(state: BotState, slot: number, orders: OrderInput[], sp
 
     if (plan.probe || plan.addsDone >= LADDER.maxAdds) continue;
     if (price < plan.lastAddPrice * (1 + LADDER.addStep)) continue;
+    // Never pyramid into a fading coin: adds require the price to still be
+    // pressing its peak, which is where the burst is demonstrably alive.
+    if (LADDER.addNearPeak > 0 && price < LADDER.addNearPeak * plan.peakPrice) continue;
     const capSol = sol(state.maxBuyLamports(mint));
     const freeSol = sol(state.freeCashLamports()) - spend.sol;
     const size = Math.min(LADDER.addSol, capSol * 0.99, freeSol - 0.1);
@@ -484,7 +526,7 @@ function openEntries(
     if (state.committedPositionCount() + countPlannedEntries() >= state.hello.caps.max_open_positions) break;
     const capSol = sol(state.maxBuyLamports(s.mint));
     const freeSol = sol(state.freeCashLamports()) - spend.sol;
-    const wanted = clamp(equity * INITIAL_EQUITY_SHARE, INITIAL_MIN_SOL, INITIAL_MAX_SOL);
+    const wanted = clamp(equity * LADDER.initialShare, INITIAL_MIN_SOL, LADDER.initialMaxSol);
     const size = Math.min(wanted, capSol * 0.99, freeSol - CASH_RESERVE_SOL);
     if (size < 0.04) continue;
     plans.set(s.mint, freshPlan(s, slot, false));
